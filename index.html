@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>CRM Nova | Offline-first + Cloud</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/localforage@1.10.0/dist/localforage.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    * { font-family: 'Inter', sans-serif; -webkit-tap-highlight-color: transparent; }
+    .btn-tap:active { transform: scale(0.96); transition: transform 0.08s; }
+    .toast-modern { position: fixed; bottom: 24px; left: 24px; right: 24px; background: rgba(0,0,0,0.85); backdrop-filter: blur(12px); color: white; padding: 14px 20px; border-radius: 60px; z-index: 200; text-align: center; font-weight: 500; font-size: 14px; }
+    .glass-card { background: rgba(255,255,255,0.85); backdrop-filter: blur(12px); border-radius: 32px; border: 1px solid rgba(255,255,255,0.5); }
+    .nav-active { background: linear-gradient(135deg, #6366f1, #8b5cf6); color: white; box-shadow: 0 4px 12px rgba(99,102,241,0.4); }
+    .contact-card { background: white; border-radius: 24px; border: 1px solid #f0f0f0; transition: 0.2s; }
+    .contact-card:active { transform: scale(0.98); }
+  </style>
+</head>
+<body class="bg-gradient-to-br from-indigo-50 via-white to-purple-50 min-h-screen">
+  <div id="app" class="max-w-md mx-auto min-h-screen relative pb-28">
+    <!-- Header fixe -->
+    <div class="bg-gradient-to-r from-indigo-600 to-purple-600 text-white px-5 pt-5 pb-6 sticky top-0 z-20 shadow-xl" style="border-radius: 0 0 36px 36px;">
+      <div class="flex justify-between items-center">
+        <div class="flex items-center gap-2"><i class="fas fa-chart-line text-2xl"></i><h1 class="text-xl font-bold">CRM Nova</h1></div>
+        <div class="flex gap-2 items-center">
+          <span id="roleBadge" class="bg-white/20 backdrop-blur px-3 py-1.5 rounded-full text-xs font-semibold"></span>
+          <button id="logoutBtn" class="bg-white/20 backdrop-blur px-3 py-1.5 rounded-full text-sm hidden btn-tap"><i class="fas fa-sign-out-alt"></i></button>
+        </div>
+      </div>
+    </div>
+    <div id="view-container" class="p-4"></div>
+    <!-- Bottom navigation -->
+    <div id="bottomNav" class="fixed bottom-4 left-4 right-4 bg-white/90 backdrop-blur-xl rounded-3xl shadow-2xl flex justify-around p-2 max-w-md mx-auto hidden z-20 border border-white/50">
+      <button data-view="dashboard" class="nav-btn flex flex-col items-center py-2 px-3 rounded-2xl text-gray-500"><i class="fas fa-chart-pie text-xl"></i><span class="text-[11px] mt-1">Tableau</span></button>
+      <button data-view="contacts" class="nav-btn flex flex-col items-center py-2 px-3 rounded-2xl text-gray-500"><i class="fas fa-address-book text-xl"></i><span class="text-[11px] mt-1">Contacts</span></button>
+      <button data-view="pipeline" class="nav-btn flex flex-col items-center py-2 px-3 rounded-2xl text-gray-500"><i class="fas fa-columns text-xl"></i><span class="text-[11px] mt-1">Pipeline</span></button>
+      <button data-view="import" class="nav-btn flex flex-col items-center py-2 px-3 rounded-2xl text-gray-500"><i class="fas fa-upload text-xl"></i><span class="text-[11px] mt-1">Import</span></button>
+      <button data-view="ai" class="nav-btn flex flex-col items-center py-2 px-3 rounded-2xl text-gray-500"><i class="fas fa-robot text-xl"></i><span class="text-[11px] mt-1">IA</span></button>
+    </div>
+  </div>
+
+  <script>
+    // ================= CONFIGURATION & ERREURS =================
+    window.onerror = function(msg, url, line, col, err) {
+      console.error("🛑 Global error:", msg, err);
+      return false;
+    };
+    console.log("🚀 Démarrage offline-first...");
+
+    const SUPABASE_URL = "https://tkikhtpzpixzscpkewlh.supabase.co";
+    const SUPABASE_ANON_KEY = "sb_publishable_or9nFB9PectQNg5BFtTrAQ_UuX_tBB2";
+    let supabase = null;          // initialisé plus tard, sans bloquer
+    let currentUser = null;       // utilisateur local (pour l'UI)
+    let currentRole = "user";
+    let currentView = "dashboard";
+    let charts = {};
+    let currentPage = 1, contactsPerPage = 25, currentSearch = "", currentFilterStatus = "all";
+    let allContactsCache = [];
+    let isOnline = navigator.onLine;
+    let syncQueue = [];            // opérations en attente
+    let realtimeChannel = null;
+
+    // ================= STOCKAGE LOCAL =================
+    async function getUsers() { return (await localforage.getItem("users")) || []; }
+    async function saveUsers(users) { await localforage.setItem("users", users); }
+    async function getContacts() { return (await localforage.getItem("contacts")) || []; }
+    async function saveContacts(contacts) { await localforage.setItem("contacts", contacts); }
+
+    // ================= AUTH LOCALE (fallback) =================
+    async function loginLocal(email, password) {
+      const users = await getUsers();
+      const user = users.find(u => u.email === email && u.password === password);
+      if (user) {
+        currentUser = user;
+        currentRole = user.role;
+        localStorage.setItem("currentUserId", user.id);
+        return true;
+      }
+      return false;
+    }
+
+    async function signupLocal(email, password) {
+      const users = await getUsers();
+      if (users.find(u => u.email === email)) return false;
+      const newUser = { id: Date.now().toString(), email, password, role: email === "admin@crm.com" ? "admin" : "user" };
+      users.push(newUser);
+      await saveUsers(users);
+      return true;
+    }
+
+    async function logoutLocal() {
+      currentUser = null;
+      currentRole = "user";
+      localStorage.removeItem("currentUserId");
+      // Déconnexion Supabase
+      if (supabase) await supabase.auth.signOut().catch(e => console.warn("Supabase logout error", e));
+      showApp(false);
+      renderLogin();
+    }
+
+    async function checkAutoLoginLocal() {
+      const userId = localStorage.getItem("currentUserId");
+      if (userId) {
+        const users = await getUsers();
+        const user = users.find(u => u.id === userId);
+        if (user) {
+          currentUser = user;
+          currentRole = user.role;
+          showApp(true);
+          await refreshCurrentView();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // ================= SUPABASE (non bloquant) =================
+    function initSupabaseSafe() {
+      try {
+        supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+        console.log("☁️ Supabase client créé");
+        // Tenter de restaurer la session existante
+        supabase.auth.getSession().then(({ data }) => {
+          if (data.session && currentUser) {
+            console.log("🔐 Session Supabase restaurée");
+            startRealtimeSubscriptions();
+            pullContactsFromCloud();
+          }
+        }).catch(e => console.warn("⚠️ Supabase session restore failed", e));
+      } catch(e) {
+        console.warn("⚠️ Supabase non disponible:", e);
+        supabase = null;
+      }
+    }
+
+    async function syncContactsToCloud(contact, operation) {
+      if (!supabase || !isOnline || !currentUser) {
+        syncQueue.push({ contact, operation });
+        console.log("📦 Ajouté à la file d'attente offline:", operation);
+        return;
+      }
+      try {
+        if (operation === 'INSERT') {
+          await supabase.from('contacts_sync').insert({ ...contact, user_id: currentUser.id });
+        } else if (operation === 'UPDATE') {
+          await supabase.from('contacts_sync').update(contact).eq('id', contact.id);
+        } else if (operation === 'DELETE') {
+          await supabase.from('contacts_sync').delete().eq('id', contact.id);
+        }
+        console.log(`✅ Contact ${operation} synchronisé`);
+      } catch(e) {
+        console.warn("⚠️ Sync failed, ajouté à la file:", e);
+        syncQueue.push({ contact, operation });
+      }
+    }
+
+    async function pullContactsFromCloud() {
+      if (!supabase || !isOnline || !currentUser) return;
+      try {
+        const { data, error } = await supabase
+          .from('contacts_sync')
+          .select('*')
+          .eq('user_id', currentUser.id)
+          .order('updated_at', { ascending: false });
+        if (error) throw error;
+        if (data) {
+          const localContacts = await getContacts();
+          // Fusion basée sur l'ID et la version
+          const merged = [...localContacts];
+          for (const cloud of data) {
+            const idx = merged.findIndex(c => c.id === cloud.id);
+            if (idx === -1) merged.push(cloud);
+            else if ((cloud.version || 0) > (merged[idx].version || 0)) merged[idx] = cloud;
+          }
+          await saveContacts(merged);
+          console.log(`☁️ Pull depuis cloud: ${data.length} contacts`);
+          if (currentView === 'contacts') await renderContacts();
+        }
+      } catch(e) {
+        console.warn("⚠️ Pull contacts échoué, mode offline:", e);
+      }
+    }
+
+    async function flushSyncQueue() {
+      if (!isOnline || !supabase || !currentUser) return;
+      console.log(`📤 Flushing ${syncQueue.length} opérations en attente...`);
+      const queueCopy = [...syncQueue];
+      syncQueue = [];
+      for (const op of queueCopy) {
+        await syncContactsToCloud(op.contact, op.operation);
+      }
+      await pullContactsFromCloud();
+    }
+
+    function startRealtimeSubscriptions() {
+      if (!supabase || !currentUser) return;
+      if (realtimeChannel) realtimeChannel.unsubscribe();
+      realtimeChannel = supabase
+        .channel('contacts-changes')
+        .on('postgres_changes', 
+          { event: '*', schema: 'public', table: 'contacts_sync', filter: `user_id=eq.${currentUser.id}` },
+          async () => {
+            console.log("🔄 Realtime event reçu, pull...");
+            await pullContactsFromCloud();
+          }
+        )
+        .subscribe((status) => {
+          console.log("📡 Realtime status:", status);
+        });
+      console.log("📡 Realtime subscriptions activées");
+    }
+
+    // ================= UI & NAVIGATION =================
+    function showToast(msg) {
+      const toast = document.createElement('div');
+      toast.className = 'toast-modern';
+      toast.innerText = msg;
+      document.body.appendChild(toast);
+      setTimeout(() => toast.remove(), 3000);
+    }
+
+    function showApp(show) {
+      const bottomNav = document.getElementById("bottomNav");
+      const logoutBtn = document.getElementById("logoutBtn");
+      if (bottomNav) bottomNav.classList.toggle("hidden", !show);
+      if (logoutBtn) logoutBtn.classList.toggle("hidden", !show);
+      const roleBadge = document.getElementById("roleBadge");
+      if (roleBadge) roleBadge.innerHTML = currentRole === "admin" ? '<i class="fas fa-crown mr-1 text-yellow-300"></i>Admin' : '<i class="fas fa-user mr-1"></i>User';
+      if (logoutBtn) logoutBtn.onclick = async () => { await logoutLocal(); };
+      if (show) attachNavListeners();
+    }
+
+    function attachNavListeners() {
+      document.querySelectorAll(".nav-btn").forEach(btn => {
+        btn.onclick = async () => {
+          currentView = btn.getAttribute("data-view");
+          await refreshCurrentView();
+          updateNavActive();
+        };
+      });
+    }
+
+    function updateNavActive() {
+      document.querySelectorAll(".nav-btn").forEach(btn => {
+        const view = btn.getAttribute("data-view");
+        if (view === currentView) {
+          btn.classList.add("nav-active");
+          btn.classList.remove("text-gray-500");
+        } else {
+          btn.classList.remove("nav-active");
+          btn.classList.add("text-gray-500");
+        }
+      });
+    }
+
+    async function refreshCurrentView() {
+      if (!currentUser) return;
+      try {
+        if (currentView === "dashboard") await renderDashboard();
+        else if (currentView === "contacts") await renderContacts();
+        else if (currentView === "pipeline") await renderPipeline();
+        else if (currentView === "import") renderImportExport();
+        else if (currentView === "ai") await renderAISuggestions();
+      } catch(e) { console.error(e); showToast("Erreur affichage"); }
+    }
+
+    // ================= ÉCRAN DE CONNEXION =================
+    function renderLogin() {
+      document.getElementById("view-container").innerHTML = `
+        <div class="flex items-center justify-center min-h-[80vh]"><div class="glass-card p-8 w-full"><div class="text-center mb-6"><i class="fas fa-chart-line text-5xl text-indigo-600 mb-3"></i><h2 class="text-3xl font-bold bg-gradient-to-r from-indigo-600 to-purple-600 bg-clip-text text-transparent">Bienvenue</h2><p class="text-gray-500 text-sm mt-1">Connectez-vous à votre CRM</p></div><div id="loginForm" class="space-y-4"><input type="email" id="loginEmail" placeholder="Email" class="w-full p-4 border border-gray-200 rounded-2xl"><input type="password" id="loginPassword" placeholder="Mot de passe" class="w-full p-4 border border-gray-200 rounded-2xl"><button id="doLogin" class="w-full bg-gradient-to-r from-indigo-600 to-purple-600 text-white py-4 rounded-2xl font-semibold btn-tap">Se connecter</button><button id="showSignup" class="w-full text-indigo-600 py-2">Créer un compte →</button><div id="loginMsg" class="text-center text-sm text-red-500"></div></div><div id="signupForm" class="space-y-4 hidden"><input type="email" id="signupEmail" placeholder="Email" class="w-full p-4 border border-gray-200 rounded-2xl"><input type="password" id="signupPassword" placeholder="Mot de passe" class="w-full p-4 border border-gray-200 rounded-2xl"><button id="doSignup" class="w-full bg-gradient-to-r from-green-500 to-emerald-600 text-white py-4 rounded-2xl font-semibold btn-tap">S'inscrire</button><button id="showLogin" class="w-full text-gray-600 py-2">← Retour</button><div id="signupMsg" class="text-center text-sm text-red-500"></div></div></div></div>`;
+      
+      document.getElementById("doLogin").onclick = async () => {
+        const email = document.getElementById("loginEmail").value;
+        const pwd = document.getElementById("loginPassword").value;
+        const msg = document.getElementById("loginMsg");
+        msg.innerText = "Connexion...";
+        // Tentative locale d'abord
+        if (await loginLocal(email, pwd)) {
+          location.reload();
+          return;
+        }
+        // Tentative Supabase si dispo
+        if (supabase) {
+          try {
+            const { error } = await supabase.auth.signInWithPassword({ email, password: pwd });
+            if (!error) {
+              // Créer un utilisateur local correspondant
+              const users = await getUsers();
+              if (!users.find(u => u.email === email)) {
+                const newUser = { id: Date.now().toString(), email, password: pwd, role: email === "admin@crm.com" ? "admin" : "user" };
+                users.push(newUser);
+                await saveUsers(users);
+              }
+              location.reload();
+              return;
+            }
+          } catch(e) { console.warn(e); }
+        }
+        msg.innerText = "Email ou mot de passe incorrect";
+      };
+      document.getElementById("showSignup").onclick = () => {
+        document.getElementById("loginForm").classList.add("hidden");
+        document.getElementById("signupForm").classList.remove("hidden");
+      };
+      document.getElementById("showLogin").onclick = () => {
+        document.getElementById("signupForm").classList.add("hidden");
+        document.getElementById("loginForm").classList.remove("hidden");
+      };
+      document.getElementById("doSignup").onclick = async () => {
+        const email = document.getElementById("signupEmail").value;
+        const pwd = document.getElementById("signupPassword").value;
+        const msg = document.getElementById("signupMsg");
+        msg.innerText = "Inscription...";
+        if (await signupLocal(email, pwd)) {
+          alert("✅ Compte créé ! Connectez-vous.");
+          document.getElementById("showLogin").click();
+        } else msg.innerText = "Email déjà utilisé";
+      };
+    }
+
+    // ================= DASHBOARD (inchangé) =================
+    async function renderDashboard() { /* garder le même code que précédent */ 
+      document.getElementById("view-container").innerHTML = `<div class="space-y-4"><div class="glass-card p-5"><canvas id="leadChart" height="140"></canvas></div><div class="glass-card p-5"><canvas id="conversionChart" height="140"></canvas></div><div class="glass-card p-5"><h3 class="font-bold">CA prévisionnel</h3><p id="caValue" class="text-3xl font-bold text-green-600">0 €</p></div><div id="notifRelance" class="glass-card p-5 bg-amber-50/80"></div></div>`;
+      const contacts = await getContacts();
+      const userContacts = contacts.filter(c => currentRole === "admin" ? true : c.userId === currentUser.id);
+      const leads = userContacts.filter(c => c.status === "lead").length;
+      const clients = userContacts.filter(c => c.status === "client").length;
+      const conversion = clients / (leads + clients || 1);
+      const totalAmount = userContacts.reduce((s,c) => s + (c.amount || 0), 0);
+      document.getElementById("caValue").innerText = totalAmount + " €";
+      if (charts.leadChart) charts.leadChart.destroy();
+      if (charts.conversionChart) charts.conversionChart.destroy();
+      charts.leadChart = new Chart(document.getElementById("leadChart").getContext("2d"), { type: 'doughnut', data: { labels: ['Leads', 'Clients'], datasets: [{ data: [leads, clients], backgroundColor: ['#f59e0b','#10b981'] }] } });
+      charts.conversionChart = new Chart(document.getElementById("conversionChart").getContext("2d"), { type: 'bar', data: { labels: ['Taux conversion'], datasets: [{ label: '%', data: [(conversion*100).toFixed(1)], backgroundColor: '#3b82f6', borderRadius: 12 }] } });
+      const today = new Date().toISOString().slice(0,10);
+      const relances = userContacts.filter(c => c.nextFollowup === today);
+      document.getElementById("notifRelance").innerHTML = relances.length ? `<i class="fas fa-bell text-amber-600 mr-2"></i> ${relances.length} relance(s) aujourd'hui !` : "✨ Aucune relance aujourd'hui";
+    }
+
+    // ================= CONTACTS (avec sync cloud) =================
+    function escapeHtml(str) { if (!str) return ''; return str.replace(/[&<>]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;'})[m]); }
+    function getStatusColor(s) {
+      if (s === "lead") return "bg-amber-100 text-amber-700";
+      if (s === "à rappeler") return "bg-blue-100 text-blue-700";
+      if (s === "client") return "bg-green-100 text-green-700";
+      return "bg-gray-100 text-gray-700";
+    }
+
+    async function renderContacts() {
+      document.getElementById("view-container").innerHTML = `<div class="space-y-3"><button id="addContactBtn" class="w-full bg-gradient-to-r from-indigo-600 to-purple-600 text-white py-4 rounded-2xl font-semibold btn-tap flex items-center justify-center gap-2"><i class="fas fa-plus"></i>Nouveau contact</button><div class="glass-card p-3"><div class="flex gap-2"><input type="text" id="searchInput" placeholder="🔍 Rechercher..." class="flex-1 p-3 border rounded-xl"><button id="searchBtn" class="bg-indigo-600 text-white px-5 rounded-xl btn-tap"><i class="fas fa-search"></i></button></div><select id="filterStatus" class="w-full mt-2 p-3 border rounded-xl"><option value="all">Tous statuts</option><option value="lead">Lead</option><option value="à rappeler">À rappeler</option><option value="client">Client</option><option value="pas intéressé">Pas intéressé</option></select></div><div id="contactsList" class="space-y-3"></div><div id="paginationControls" class="flex justify-between items-center glass-card p-3"></div></div>`;
+      await loadContactsAndApplyFilters();
+      document.getElementById("addContactBtn").onclick = () => editContactForm(null);
+      document.getElementById("searchBtn").onclick = () => { currentSearch = document.getElementById("searchInput").value.trim().toLowerCase(); currentPage = 1; loadContactsAndApplyFilters(); };
+      document.getElementById("searchInput").addEventListener("keypress", e => { if(e.key === "Enter") { currentSearch = e.target.value.trim().toLowerCase(); currentPage = 1; loadContactsAndApplyFilters(); } });
+      document.getElementById("filterStatus").addEventListener("change", () => { currentFilterStatus = document.getElementById("filterStatus").value; currentPage = 1; loadContactsAndApplyFilters(); });
+    }
+
+    async function loadContactsAndApplyFilters() {
+      const all = await getContacts();
+      allContactsCache = all.filter(c => currentRole === "admin" ? true : c.userId === currentUser.id);
+      let filtered = allContactsCache;
+      if (currentSearch) filtered = filtered.filter(c => c.name.toLowerCase().includes(currentSearch) || (c.email && c.email.toLowerCase().includes(currentSearch)) || (c.phone && c.phone.includes(currentSearch)));
+      if (currentFilterStatus !== "all") filtered = filtered.filter(c => c.status === currentFilterStatus);
+      const totalPages = Math.ceil(filtered.length / contactsPerPage);
+      if (currentPage > totalPages) currentPage = totalPages || 1;
+      const start = (currentPage-1)*contactsPerPage;
+      const pageContacts = filtered.slice(start, start+contactsPerPage);
+      const listDiv = document.getElementById("contactsList");
+      if (!listDiv) return;
+      if (pageContacts.length === 0) {
+        listDiv.innerHTML = "<div class='glass-card p-8 text-center text-gray-400'><i class='fas fa-users text-4xl mb-2'></i><p>Aucun contact</p></div>";
+      } else {
+        listDiv.innerHTML = "";
+        for (let c of pageContacts) {
+          const card = document.createElement("div"); card.className = "contact-card p-4 mb-3";
+          card.innerHTML = `
+            <div class="flex justify-between items-start">
+              <div class="flex-1">
+                <h3 class="font-bold text-lg">${escapeHtml(c.name)}</h3>
+                ${c.email ? `<p class="text-sm text-gray-600 mt-1"><i class="fas fa-envelope mr-2"></i>${escapeHtml(c.email)}</p>` : ''}
+                ${c.phone ? `<p class="text-sm text-gray-600"><i class="fas fa-phone mr-2"></i>${escapeHtml(c.phone)}</p>` : ''}
+                ${c.address ? `<p class="text-sm text-gray-600"><i class="fas fa-location-dot mr-2"></i>${escapeHtml(c.address)}</p>` : ''}
+                <span class="inline-block text-xs px-3 py-1 rounded-full mt-2 ${getStatusColor(c.status)}">${c.status}</span>
+                ${c.nextFollowup ? `<div class="text-xs text-gray-400 mt-2"><i class="far fa-calendar-alt mr-1"></i>Relance: ${c.nextFollowup}</div>` : ''}
+              </div>
+              <div class="flex flex-col gap-2 ml-2">
+                <button data-id="${c.id}" class="editContact text-indigo-600 p-2"><i class="fas fa-edit"></i></button>
+                <button data-id="${c.id}" class="deleteContact text-red-500 p-2"><i class="fas fa-trash"></i></button>
+                <button data-id="${c.id}" class="callContact text-green-600 p-2"><i class="fas fa-phone-alt"></i></button>
+              </div>
+            </div>`;
+          card.querySelector(".editContact").onclick = (e) => { e.stopPropagation(); editContactForm(c); };
+          card.querySelector(".deleteContact").onclick = async (e) => { e.stopPropagation(); if(confirm("Supprimer ?")) await deleteContact(c.id); };
+          card.querySelector(".callContact").onclick = (e) => { e.stopPropagation(); if(c.phone) window.location.href = `tel:${c.phone}`; else alert("Numéro manquant"); };
+          listDiv.appendChild(card);
+        }
+      }
+      const pagDiv = document.getElementById("paginationControls");
+      if (totalPages > 1) {
+        pagDiv.innerHTML = `<button id="prevPage" class="bg-gray-100 px-4 py-2 rounded-xl btn-tap" ${currentPage===1?'disabled':''}>◀</button><span class="text-sm">${currentPage}/${totalPages}</span><button id="nextPage" class="bg-gray-100 px-4 py-2 rounded-xl btn-tap" ${currentPage===totalPages?'disabled':''}>▶</button>`;
+        document.getElementById("prevPage")?.addEventListener("click",()=>{ if(currentPage>1){ currentPage--; loadContactsAndApplyFilters(); } });
+        document.getElementById("nextPage")?.addEventListener("click",()=>{ if(currentPage<totalPages){ currentPage++; loadContactsAndApplyFilters(); } });
+      } else pagDiv.innerHTML = `<span class="text-xs text-gray-400">${filtered.length} contact(s)</span>`;
+    }
+
+    async function editContactForm(contact) {
+      const isNew = !contact;
+      const fields = {
+        name: contact?.name || "", email: contact?.email || "", phone: contact?.phone || "",
+        address: contact?.address || "", postalCode: contact?.postalCode || "",
+        status: contact?.status || "lead", nextFollowup: contact?.nextFollowup || "",
+        amount: contact?.amount || 0
+      };
+      const modalHtml = `<div class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50"><div class="bg-white rounded-3xl p-6 w-full max-w-md space-y-3 max-h-[90vh] overflow-y-auto"><h3 class="font-bold text-xl">${isNew ? "Nouveau contact" : "Modifier"}</h3><input id="cname" placeholder="Nom" class="w-full p-3 border rounded-xl" value="${escapeHtml(fields.name)}"><input id="cemail" placeholder="Email" class="w-full p-3 border rounded-xl" value="${escapeHtml(fields.email)}"><input id="cphone" placeholder="Téléphone" class="w-full p-3 border rounded-xl" value="${escapeHtml(fields.phone)}"><input id="caddress" placeholder="Adresse" class="w-full p-3 border rounded-xl" value="${escapeHtml(fields.address)}"><input id="cpostal" placeholder="Code postal" class="w-full p-3 border rounded-xl" value="${escapeHtml(fields.postalCode)}"><input id="camount" type="number" placeholder="Montant (€)" class="w-full p-3 border rounded-xl" value="${fields.amount}"><select id="cstatus" class="w-full p-3 border rounded-xl"><option ${fields.status==="lead"?"selected":""}>lead</option><option ${fields.status==="à rappeler"?"selected":""}>à rappeler</option><option ${fields.status==="client"?"selected":""}>client</option><option ${fields.status==="pas intéressé"?"selected":""}>pas intéressé</option></select><input id="cnext" type="date" class="w-full p-3 border rounded-xl" value="${fields.nextFollowup}"><div class="flex gap-2"><button id="saveContactBtn" class="bg-indigo-600 text-white flex-1 py-3 rounded-xl font-semibold">Enregistrer</button><button id="closeModal" class="bg-gray-200 flex-1 py-3 rounded-xl">Annuler</button></div></div></div>`;
+      const div = document.createElement("div"); div.innerHTML = modalHtml; document.body.appendChild(div);
+      div.querySelector("#saveContactBtn").onclick = async () => {
+        const data = {
+          id: isNew ? Date.now().toString() : contact.id,
+          name: div.querySelector("#cname").value,
+          email: div.querySelector("#cemail").value,
+          phone: div.querySelector("#cphone").value,
+          address: div.querySelector("#caddress").value,
+          postalCode: div.querySelector("#cpostal").value,
+          amount: parseFloat(div.querySelector("#camount").value) || 0,
+          status: div.querySelector("#cstatus").value,
+          nextFollowup: div.querySelector("#cnext").value,
+          userId: currentUser.id,
+          createdAt: contact?.createdAt || Date.now(),
+          version: (contact?.version || 0) + 1
+        };
+        let contacts = await getContacts();
+        if (isNew) contacts.push(data);
+        else {
+          const idx = contacts.findIndex(c => c.id === contact.id);
+          if (idx !== -1) contacts[idx] = data;
+        }
+        await saveContacts(contacts);
+        await syncContactsToCloud(data, isNew ? 'INSERT' : 'UPDATE');
+        div.remove();
+        await refreshCurrentView();
+      };
+      div.querySelector("#closeModal").onclick = () => div.remove();
+    }
+
+    async function deleteContact(id) {
+      let contacts = await getContacts();
+      const deleted = contacts.find(c => c.id === id);
+      contacts = contacts.filter(c => c.id !== id);
+      await saveContacts(contacts);
+      if (deleted) await syncContactsToCloud(deleted, 'DELETE');
+      await refreshCurrentView();
+    }
+
+    // ================= PIPELINE (simplifié) =================
+    async function renderPipeline() {
+      document.getElementById("view-container").innerHTML = `<div class="space-y-4"><h2 class="font-bold text-xl">Pipeline de vente</h2><div id="kanban" class="grid grid-cols-2 gap-3"></div></div>`;
+      const contacts = await getContacts();
+      const userContacts = contacts.filter(c => currentRole === "admin" ? true : c.userId === currentUser.id);
+      const statuses = ["lead", "à rappeler", "client", "pas intéressé"];
+      const kanban = document.getElementById("kanban");
+      kanban.innerHTML = "";
+      for (let s of statuses) {
+        const items = userContacts.filter(c => c.status === s);
+        const totalAmount = items.reduce((sum,c) => sum + (c.amount || 0), 0);
+        const col = document.createElement("div"); col.className = "glass-card p-3";
+        col.innerHTML = `<div class="flex justify-between items-center mb-2"><h3 class="font-semibold text-sm capitalize">${s}</h3><span class="text-xs font-bold text-green-700">${totalAmount}€</span></div><div class="space-y-2">${items.map(c => `<div class="bg-white rounded-xl p-2 shadow-sm"><b>${escapeHtml(c.name)}</b><br><span class="text-xs">${escapeHtml(c.phone||'')}</span><br><button class="text-indigo-600 mt-1 text-xs font-medium" data-id="${c.id}">Changer statut</button></div>`).join("")}</div>`;
+        kanban.appendChild(col);
+        col.querySelectorAll("button").forEach(btn => btn.onclick = () => updateStatus(btn.dataset.id));
+      }
+    }
+    async function updateStatus(id) {
+      let contacts = await getContacts();
+      const contact = contacts.find(c => c.id === id);
+      if (!contact) return;
+      const newStatus = prompt("Nouveau statut (lead, à rappeler, client, pas intéressé)", contact.status);
+      if (newStatus && ["lead","à rappeler","client","pas intéressé"].includes(newStatus)) {
+        contact.status = newStatus;
+        contact.version = (contact.version || 0) + 1;
+        await saveContacts(contacts);
+        await syncContactsToCloud(contact, 'UPDATE');
+        await refreshCurrentView();
+      }
+    }
+
+    // ================= IMPORT (reprise du précédent) =================
+    async function renderImportExport() {
+      document.getElementById("view-container").innerHTML = `
+        <div class="space-y-5">
+          <div class="glass-card p-6"><h3 class="font-bold text-lg"><i class="fas fa-upload mr-2 text-indigo-600"></i>Import Excel/CSV</h3><p class="text-xs text-gray-500 mb-3">Colonnes reconnues : tel, NOM, PRENOM, RUE, COD_POSTAL</p><input type="file" id="importFile" accept=".xlsx,.xls,.csv" class="my-2 w-full p-2 border rounded-xl"><button id="doImport" class="bg-green-600 text-white w-full py-3 rounded-xl font-semibold btn-tap">Importer</button><div id="importPreview" class="mt-3 text-xs text-gray-500"></div></div>
+          ${currentRole === "admin" ? `<div class="glass-card p-6"><h3 class="font-bold text-lg"><i class="fas fa-download mr-2 text-blue-600"></i>Export global</h3><button id="exportExcel" class="bg-blue-600 text-white w-full py-3 rounded-xl font-semibold btn-tap">Télécharger .xlsx</button></div>
+          <div class="glass-card p-6 border border-red-200 bg-red-50/50"><h3 class="font-bold text-lg text-red-700"><i class="fas fa-trash-alt mr-2"></i>Zone dangereuse</h3><button id="deleteAllContacts" class="bg-red-600 text-white w-full py-3 rounded-xl font-semibold btn-tap">🗑️ Supprimer TOUS les contacts</button><p class="text-xs text-red-500 mt-2">⚠️ Action irréversible</p></div>` : ""}
+        </div>`;
+      document.getElementById("doImport").onclick = async () => {
+        const file = document.getElementById("importFile").files[0];
+        if (!file) return alert("Choisissez un fichier");
+        const preview = document.getElementById("importPreview");
+        preview.innerHTML = "Lecture...";
+        const data = await file.arrayBuffer();
+        const workbook = XLSX.read(data);
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(sheet);
+        if (rows.length === 0) { preview.innerHTML = "Aucune donnée"; return; }
+        preview.innerHTML = `Colonnes trouvées : ${Object.keys(rows[0]).join(", ")}<br>`;
+        let contacts = await getContacts();
+        let imported = 0, updated = 0;
+        for (let row of rows) {
+          let name = "";
+          if (row["PRENOM"] && row["NOM"]) name = `${row["PRENOM"]} ${row["NOM"]}`;
+          else if (row["NOM"]) name = row["NOM"];
+          else name = row["nom"] || row["Name"] || "Sans nom";
+          const phone = row["tel"] || row["Téléphone"] || row["phone"] || "";
+          const address = row["RUE"] || row["Adresse"] || "";
+          const postalCode = row["COD_POSTAL"] || "";
+          const existing = contacts.find(c => c.phone === phone && phone !== "");
+          if (existing && phone) {
+            existing.name = existing.name || name;
+            existing.address = existing.address || address;
+            existing.postalCode = existing.postalCode || postalCode;
+            existing.version = (existing.version || 0) + 1;
+            updated++;
+          } else {
+            const newContact = {
+              id: Date.now().toString() + Math.random().toString(36).substr(2,5),
+              name, email: "", phone, address, postalCode,
+              status: "lead", nextFollowup: "", amount: 0,
+              userId: currentUser.id, createdAt: Date.now(), version: 1
+            };
+            contacts.push(newContact);
+            imported++;
+          }
+        }
+        await saveContacts(contacts);
+        preview.innerHTML += `✅ ${imported} importés, ${updated} mis à jour`;
+        showToast(`${imported} contacts importés, ${updated} mis à jour`);
+        await refreshCurrentView();
+      };
+      if (currentRole === "admin") {
+        document.getElementById("exportExcel")?.addEventListener("click", async () => {
+          const contacts = await getContacts();
+          const ws = XLSX.utils.json_to_sheet(contacts.map(c => ({ Nom: c.name, Téléphone: c.phone, Adresse: c.address, CodePostal: c.postalCode, Statut: c.status })));
+          const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, "CRM");
+          XLSX.writeFile(wb, `crm_export_${new Date().toISOString()}.xlsx`);
+        });
+        document.getElementById("deleteAllContacts")?.addEventListener("click", async () => {
+          if (confirm("⚠️ Supprimer TOUS les contacts ?")) {
+            await localforage.setItem("contacts", []);
+            showToast("✅ Tous les contacts supprimés");
+            await refreshCurrentView();
+          }
+        });
+      }
+    }
+
+    // ================= IA =================
+    async function renderAISuggestions() {
+      document.getElementById("view-container").innerHTML = `<div class="space-y-4"><div class="glass-card p-6 bg-gradient-to-r from-purple-50 to-pink-50"><h3 class="font-bold text-lg"><i class="fas fa-fire text-orange-500 mr-2"></i>Prospect chaud suggéré</h3><div id="hotProspect"></div></div><div class="glass-card p-6"><h3 class="font-bold text-lg"><i class="fas fa-message mr-2 text-indigo-600"></i>Génération de message</h3><select id="aiContactSelect" class="w-full p-3 border rounded-xl my-2"></select><textarea id="aiMsgPreview" rows="3" class="w-full p-3 border rounded-xl" placeholder="Cliquez sur Générer"></textarea><div class="flex flex-wrap gap-2 mt-3"><button id="genMsgBtn" class="bg-indigo-600 text-white px-4 py-2 rounded-xl flex-1"><i class="fas fa-brain"></i> Générer</button><button id="sendSMS" class="bg-green-600 text-white px-4 py-2 rounded-xl flex-1"><i class="fas fa-sms"></i> SMS</button><button id="sendWhatsApp" class="bg-teal-600 text-white px-4 py-2 rounded-xl flex-1"><i class="fab fa-whatsapp"></i> WhatsApp</button></div></div></div>`;
+      const contacts = await getContacts();
+      const userContacts = contacts.filter(c => currentRole === "admin" ? true : c.userId === currentUser.id);
+      const select = document.getElementById("aiContactSelect");
+      userContacts.forEach(c => { let opt = document.createElement("option"); opt.value = c.id; opt.textContent = `${c.name} (${c.status})`; select.appendChild(opt); });
+      const hot = userContacts.filter(c=>c.status==="lead").sort((a,b)=>(a.nextFollowup||'9999')-(b.nextFollowup||'9999'))[0];
+      document.getElementById("hotProspect").innerHTML = hot ? `<div class="flex justify-between"><div><b>${escapeHtml(hot.name)}</b><br>${escapeHtml(hot.phone)}</div><button id="callHotBtn" class="bg-red-500 text-white px-4 py-2 rounded-xl btn-tap">Appeler</button></div>` : "Aucun lead actif";
+      if(hot) document.getElementById("callHotBtn")?.addEventListener("click",()=>window.location.href=`tel:${hot.phone}`);
+      document.getElementById("genMsgBtn").onclick = () => {
+        const c = userContacts.find(c=>c.id==select.value);
+        if(!c) return;
+        let msg = `Bonjour ${c.name}, `;
+        if(c.status==="lead") msg += `Nous aimerions discuter de vos besoins.`;
+        else msg += `Suite à notre échange, restons en contact.`;
+        document.getElementById("aiMsgPreview").value = msg;
+      };
+      document.getElementById("sendSMS").onclick = ()=>{ let c=userContacts.find(c=>c.id==select.value); if(c?.phone) window.location.href=`sms:${c.phone}?body=${encodeURIComponent(document.getElementById("aiMsgPreview").value)}`; else alert("Pas de numéro"); };
+      document.getElementById("sendWhatsApp").onclick = ()=>{ let c=userContacts.find(c=>c.id==select.value); if(c?.phone) window.location.href=`https://wa.me/${c.phone.replace(/[^0-9]/g,'')}?text=${encodeURIComponent(document.getElementById("aiMsgPreview").value)}`; else alert("Pas de numéro"); };
+    }
+
+    // ================= GESTIONNAIRES ONLINE/OFFLINE =================
+    window.addEventListener('online', async () => {
+      isOnline = true;
+      console.log("🌐 Connecté, synchronisation...");
+      showToast("🌐 Connecté, synchronisation en cours");
+      await flushSyncQueue();
+      await pullContactsFromCloud();
+      startRealtimeSubscriptions();
+      if (currentView === 'contacts') await renderContacts();
+    });
+    window.addEventListener('offline', () => {
+      isOnline = false;
+      console.log("📴 Mode hors-ligne activé");
+      showToast("📴 Mode hors-ligne");
+    });
+
+    // ================= DÉMARRAGE (non bloquant) =================
+    document.addEventListener("DOMContentLoaded", async () => {
+      console.log("📱 DOM prêt, lancement UI...");
+      await initStorageLocal();   // initialise les users par défaut et contacts
+      initSupabaseSafe();        // tentative en arrière-plan
+      await checkAutoLoginLocal();
+    });
+
+    async function initStorageLocal() {
+      let users = await getUsers();
+      if (users.length === 0) {
+        users = [
+          { id: "1", email: "admin@crm.com", password: "admin123", role: "admin" },
+          { id: "2", email: "user@test.com", password: "user123", role: "user" }
+        ];
+        await saveUsers(users);
+      }
+      let contacts = await getContacts();
+      if (contacts.length === 0) await saveContacts([]);
+    }
+  </script>
+</body>
+</html>
